@@ -1,14 +1,19 @@
 package node
 
-const LEADER = 1
-const CANDIDATE = 2
-const FOLLOWER = 3
-const CloseListener = -1
+import "time"
 
-// 10x of HeartBeatSendInterval
+const (
+	FOLLOWER = iota
+	CANDIDATE
+	LEADER
+)
+const (
+	heartbeatInterval  = 50 * time.Millisecond
+	requestTimeout     = 500 * time.Millisecond
+	minElectionTimeout = 500 * time.Millisecond
+)
 
-const HeartBeatTimerMaxTimeMs = 1000
-const HeartBeatTimerMinTimeMs = 500
-const electionMaxDurationMs = 1000
-const HeartBeatSendIntervalMS = 50
-const RequestTimeoutMS = 500
+type Node struct {
+	Id      string `yaml:"id"`
+	Address string `yaml:"address"`
+}

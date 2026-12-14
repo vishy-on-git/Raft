@@ -2,139 +2,75 @@ package node
 
 import (
 	"context"
-	"log/slog"
-	"time"
+	pb "github.com/vishy-on-git/Raft-KV/server/raft_proto"
 )
 
-func (s *Server) finishElection(electionTerm int) {
-	s.Mu.Lock()
-	// if the electionTerm is Higher or equal than the ongoing electionTerm then finish the election
-	// if the ongoing electionElectionTerm is greater meaning some other election was triggered and we have to give it more preference and we should not end up cancelling it
-	if electionTerm >= s.ongoingElectionTerm {
-		s.ongoingElectionTerm = 0
-		s.ongoingElection = false
-		s.cancelOngoingElection = nil
+func (s *Server) campaign(ctx context.Context) {
+	s.term++
+	s.role, s.votes, s.votedFor = CANDIDATE, 1, s.id
+	s.resetDeadline()
+	if s.save() != nil {
+		return
 	}
-	s.Mu.Unlock()
-}
-
-func (s *Server) StartElection() {
-
-	var voteCh = make(chan int, len(s.peers.node_info))
-
-	//self vote
-	voteCount := 1
-
-	// ask for votes to all the nodes
-	// no response for 500 ms then cancel the request
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(RequestTimeoutMS*time.Millisecond))
-	defer cancel()
-
-	s.Mu.Lock()
-	// reset election timeout timer
-	s.electionTimer.Reset(time.Millisecond * electionMaxDurationMs)
-	s.ongoingElection = true
-	var electionTerm = s.currentTerm
-	s.ongoingElectionTerm = electionTerm
-	s.cancelOngoingElection = cancel
-	s.Mu.Unlock()
-
-	defer s.finishElection(electionTerm)
-
-	for _, peer := range s.peers.node_info {
-		address := peer.Address
-		go requestVote(ctx, address, voteCh)
+	if s.majority() == 1 {
+		s.becomeLeader()
+		return
 	}
-
-	responseCount := 0
-
-	for {
-
-		select {
-		case voteVal := <-voteCh:
-			responseCount++
-			voteCount += voteVal
-
-			majority := voteCount > ((len(s.peers.node_info) + 1) / 2)
-
-			if majority {
-				s.StateCh <- LEADER
+	req := &pb.RequestVoteRequest{Term: s.term, CandidateId: s.id, LastLogIndex: s.last(), LastLogTerm: s.termAt(s.last())}
+	for _, p := range s.peers {
+		go func() {
+			rpc, cancel := context.WithTimeout(ctx, requestTimeout)
+			defer cancel()
+			r, err := p.client.RequestVote(rpc, req)
+			if err != nil {
 				return
 			}
-
-			if responseCount == len(s.peers.node_info) && !majority {
-				s.StateCh <- FOLLOWER
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.failure != nil || ctx.Err() != nil {
 				return
 			}
-
-		case <-ctx.Done():
-
-			//cancel election by higerTerm rpc or requestTimesout
-			s.StateCh <- FOLLOWER
-
-			return
-		}
-	}
-	// voting finished
-	// if requestVote has majority then become leader
-	// otherwise become a Follower
-
-}
-
-// here the api call will happen
-func requestVote(ctx context.Context, address string, VoteCh chan int) {
-
-	//requestVoteRpc
-
-}
-
-func (s *Server) SendHeartBeats() {
-
-	ticker := time.NewTicker(HeartBeatSendIntervalMS * time.Millisecond)
-
-	for {
-
-		<-ticker.C
-
-		// if under the election timeout no appendEntries is sent then just send an empty AppendEntries RPC otherwise don't
-		s.Mu.Lock()
-		leaderId := s.leaderId
-		nodeId := s.node.Id
-		s.Mu.Unlock()
-
-		if leaderId != nodeId {
-			return
-		}
-
-		for _, peer := range s.peers.node_info {
-
-			go func() {
-				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(RequestTimeoutMS*time.Millisecond))
-				SendHeartBeat(ctx, peer.Address)
-				defer cancel()
-			}()
-		}
-
+			if r.Term > s.term {
+				s.stepDown(r.Term)
+				s.save()
+				return
+			}
+			if s.role != CANDIDATE || s.term != req.Term || r.Term != s.term || !r.VoteGranted {
+				return
+			}
+			s.votes++
+			if s.votes >= s.majority() {
+				s.becomeLeader()
+				if s.failure == nil {
+					s.replicate(ctx)
+				}
+			}
+		}()
 	}
 }
 
-func (s *Server) ResetHeartBeatTimer() {
-	// start a timer if no heartbeat recieved then convert to candidate
-	s.heartBeatTimer.Reset(getRandomHeartBeatTimeout())
-
-}
-
-func (s *Server) ListenForHeartBeatTimeouts() {
-	<-s.heartBeatTimer.C
-	s.Mu.Lock()
-	slog.Info("HeartBeat Timed out", "stateChange", "converting to candidate", "action", "starting election", "currentTerm", s.currentTerm)
-	s.Mu.Unlock()
-	s.StateCh <- CANDIDATE
-	s.heartBeatTimer.Stop()
-}
-
-func (s *Server) incrementTerm() {
-	s.Mu.Lock()
-	s.currentTerm++
-	s.Mu.Unlock()
+func (s *Server) RequestVote(_ context.Context, r *pb.RequestVoteRequest) (*pb.RequestVoteResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failure != nil {
+		return nil, s.failure
+	}
+	dirty := r.Term > s.term
+	if dirty {
+		s.stepDown(r.Term)
+	}
+	lastTerm := s.termAt(s.last())
+	current := r.LastLogTerm > lastTerm || r.LastLogTerm == lastTerm && r.LastLogIndex >= s.last()
+	grant := r.Term == s.term && s.peers[r.CandidateId] != nil && current && (s.votedFor == "" || s.votedFor == r.CandidateId)
+	if grant {
+		s.votedFor = r.CandidateId
+		s.resetDeadline()
+		dirty = true
+	}
+	if dirty {
+		if err := s.save(); err != nil {
+			return nil, err
+		}
+	}
+	return &pb.RequestVoteResponse{Term: s.term, VoteGranted: grant}, nil
 }

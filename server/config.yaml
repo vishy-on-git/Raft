@@ -1,1 +1,7 @@
-
+nodes:
+  - id: node-1
+    address: 127.0.0.1:50051
+  - id: node-2
+    address: 127.0.0.1:50052
+  - id: node-3
+    address: 127.0.0.1:50053

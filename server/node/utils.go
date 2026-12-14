@@ -1,39 +1,19 @@
 package node
 
 import (
-	"fmt"
-	"math/rand"
-	"strconv"
-	"strings"
+	"math/rand/v2"
 	"time"
 )
 
-func getRandomHeartBeatTimeout() time.Duration {
-
-	return time.Duration(rand.Intn(HeartBeatTimerMaxTimeMs-HeartBeatTimerMinTimeMs+1) + HeartBeatTimerMinTimeMs)
-
+func (s *Server) resetDeadline() {
+	s.deadline = time.Now().Add(minElectionTimeout + rand.N(minElectionTimeout))
 }
 
-// Op,NS,Key,Value,CasValue,3
-func (s *Server) ParseLog(log string) (Log, error) {
-
-	values := strings.Split(log, ",")
-
-	newLogEntry := Log{}
-
-	if len(values) != 6 {
-		return Log{}, fmt.Errorf("ParseLog -> error Parsing Log length not enough %s", log)
+func (s *Server) majority() int { return (len(s.peers)+1)/2 + 1 }
+func (s *Server) last() int64   { return int64(len(s.entries)) - 1 }
+func (s *Server) termAt(i int64) int64 {
+	if i < 0 {
+		return 0
 	}
-
-	newLogEntry.Operation = values[0]
-	newLogEntry.Namespace = values[1]
-	newLogEntry.Key = values[2]
-	newLogEntry.Value = values[3]
-	newLogEntry.CasValue = values[4]
-	// ignoring the err because index value is just for debugging
-	index, _ := strconv.Atoi(values[5])
-	newLogEntry.LogIndex = index
-	newLogEntry.Term = s.currentTerm
-
-	return newLogEntry, nil
+	return s.entries[i].Term
 }

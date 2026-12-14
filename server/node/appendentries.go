@@ -2,110 +2,111 @@ package node
 
 import (
 	"context"
-
-	pb "github.com/SagarSingh2003/Raft-KV/server/raft_proto"
-	statemachine "github.com/SagarSingh2003/Raft-KV/server/state_machine"
+	pb "github.com/vishy-on-git/Raft-KV/server/raft_proto"
+	"google.golang.org/protobuf/proto"
+	"slices"
 )
 
-
-func (s *Server) AppendEntries(ctx context.Context , in *pb.AppendEntriesRequest) ( *pb.AppendEntriesResponse, error){
-	
-	if in.Term 
-
-}
-
-func SendHeartBeat(ctx context.Context, address string) {
-
-	//append entry rpc call here.
-
-	//TODO: Put this in the rpc call above
-	// s.Mu.Lock()
-	// s.peerLastContactTime[peer.Id] = lastContactTime
-	// s.Mu.Unlock()
-}
-
-func (s *Server) checkLogAvailability(nextIndex int) (int, bool) {
-
-	s.Mu.Lock()
-	last_log_index := len(s.log) - 1
-	s.Mu.Unlock()
-
-	if nextIndex <= last_log_index {
-		return last_log_index, true
+func (s *Server) AppendEntries(_ context.Context, r *pb.AppendEntriesRequest) (*pb.AppendEntriesResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failure != nil {
+		return nil, s.failure
 	}
-
-	return -1, false
-}
-
-func (s *Server) checkLogCorrectness(prevLogIndex int, prevLogTerm int) bool {
-	return true
-}
-
-func (s *Server) appendEntryToLocalLog(log Log) {
-
-	s.Mu.Lock()
-	s.log = append(s.log, log)
-	s.Mu.Unlock()
-
-}
-
-func (s *Server) ApplyLogsToSM(log Log) {
-
-	s.Mu.Lock()
-	cid := s.commitIndex
-	lastApplied := s.lastApplied
-	log_entries := s.log
-	s.Mu.Unlock()
-
-	s.Sm.Mu.Lock()
-	for _, log := range log_entries {
-		s.Sm.ApplyLogs(cid, lastApplied, []statemachine.Log{
-			{
-				Operation: log.Operation,
-				NameSpace: log.Namespace,
-				Key:       log.Key,
-				Value:     log.Value,
-				CasValue:  log.CasValue,
-			},
-		})
+	out := &pb.AppendEntriesResponse{Term: s.term}
+	if r.Term < s.term || s.peers[r.LeaderId] == nil {
+		return out, nil
 	}
-	s.Sm.Mu.Unlock()
-
+	dirty := r.Term > s.term
+	s.stepDown(r.Term)
+	s.resetDeadline()
+	out.Term = s.term
+	prev := r.PrevLogIndex
+	if prev >= -1 && prev <= s.last() && s.termAt(prev) == r.PrevLogTerm && validEntries(r.Entries, r.PrevLogTerm, r.Term) {
+		out.Success = true
+		for i, e := range r.Entries {
+			idx := prev + 1 + int64(i)
+			if idx <= s.last() && s.termAt(idx) == e.Term {
+				continue
+			}
+			if idx <= s.commit {
+				out.Success = false
+				break
+			}
+			s.entries = s.entries[:idx]
+			for _, entry := range r.Entries[i:] {
+				s.entries = append(s.entries, proto.CloneOf(entry))
+			}
+			dirty = true
+			break
+		}
+		// Only the prefix matched by this request is known to agree with the leader.
+		if n := min(r.LeaderCommit, prev+int64(len(r.Entries))); out.Success && n > s.commit {
+			s.commit = n
+			dirty = true
+		}
+	}
+	if dirty {
+		if err := s.save(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
-func (s *Server) LeaderIncrementCommitIndex() int {
+func (s *Server) replicate(ctx context.Context) {
+	for _, p := range s.peers {
+		if p.busy {
+			continue
+		}
+		p.busy = true
+		end := min(s.last()+1, p.next+64)
+		req := &pb.AppendEntriesRequest{Term: s.term, LeaderId: s.id, PrevLogIndex: p.next - 1, PrevLogTerm: s.termAt(p.next - 1), Entries: slices.Clone(s.entries[p.next:end]), LeaderCommit: s.commit}
+		go s.sendAppend(ctx, p, req)
+	}
+}
 
-	// i have to find a N such that 1. N > commitIndex 2. Majority of MatchIndexSlice[i] >= N 3. log[N] == currenntTerm
+func (s *Server) sendAppend(ctx context.Context, p *peer, req *pb.AppendEntriesRequest) {
+	rpc, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	r, err := p.client.AppendEntries(rpc, req)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p.busy = false
+	if s.failure != nil || err != nil || ctx.Err() != nil {
+		return
+	}
+	if r.Term > s.term {
+		s.stepDown(r.Term)
+		s.save()
+		return
+	}
+	if s.role != LEADER || s.term != req.Term || r.Term != s.term {
+		return
+	}
+	if !r.Success {
+		p.next = max(0, p.next-1)
+		return
+	}
+	p.match = req.PrevLogIndex + int64(len(req.Entries))
+	p.next = p.match + 1
+	if s.advanceCommit() {
+		s.save()
+	}
+}
 
-	s.Mu.Lock()
-	term := s.currentTerm
-
-	log := make([]Log, len(s.log))
-	copy(log, s.log)
-
-	commitIndex := s.commitIndex
-
-	matchIndexState := make([]matchIndexStateT, len(s.matchIndex))
-	copy(matchIndexState, s.matchIndex)
-
-	s.Mu.Unlock()
-
-	for n := (len(log) - 1); n > commitIndex; n-- {
-
-		count := 0
-
-		//in matchIndex we have decided to store the leader's match Index(it's last log index as well)
-		for _, matchIndexNodeInfo := range matchIndexState {
-			if matchIndexNodeInfo.matchIndex >= n {
+func (s *Server) advanceCommit() bool {
+	for i := s.last(); i > s.commit && s.termAt(i) == s.term; i-- {
+		count := 1
+		for _, p := range s.peers {
+			if p.match >= i {
 				count++
 			}
 		}
-
-		// +1 because we count the leader itself too not present in peers
-		if count >= ((len(s.peers.node_info)+1)/2)+1 && log[n].Term == term {
-			return n
+		if count >= s.majority() {
+			s.commit = i
+			return true
 		}
 	}
-
-	return -1
+	return false
 }
